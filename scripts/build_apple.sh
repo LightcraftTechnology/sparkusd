@@ -56,15 +56,16 @@ else
   target=(--build-target iOS)
 fi
 
-# Build. Ad-hoc signed (--codesign-id -): build_usd.py would otherwise sign with the first
+# Build. Ad-hoc signed (--codesign-id=-): build_usd.py would otherwise sign with the first
 # Apple Development identity in this Mac's keychain. Apps sign what they embed themselves.
+# The =value forms: argparse takes a separate value starting with "-" for another option.
 "$py" "$WORK/OpenUSD/build_scripts/build_usd.py" \
   ${target[@]+"${target[@]}"} \
   --build-monolithic \
   --no-python \
   --materialx \
-  --codesign-id - \
-  --cmake-build-args "-DCMAKE_OSX_DEPLOYMENT_TARGET=$min" \
+  --codesign-id=- \
+  "--cmake-build-args=-DCMAKE_OSX_DEPLOYMENT_TARGET=$min" \
   --src "$WORK/deps-$platform" \
   --build "$WORK/build-$platform" \
   "$install"

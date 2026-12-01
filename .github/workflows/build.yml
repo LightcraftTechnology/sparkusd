@@ -16,6 +16,12 @@ on:
 permissions:
   contents: read
 
+# One run at a time per branch, queued, never cancelled: two runs on main would build the same
+# files and both upload them. A queued run sees what the one before it uploaded and skips it.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   check:
     runs-on: ubuntu-latest
