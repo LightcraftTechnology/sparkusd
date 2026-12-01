@@ -40,7 +40,8 @@ commit=$(git -C "$SPARKUSD_ROOT" rev-parse -q --verify HEAD 2> /dev/null || echo
 if [ -z "$(git -C "$SPARKUSD_ROOT" status --porcelain 2> /dev/null)" ]; then dirty=false; else dirty=true; fi
 case "$(uname -s)" in
   Darwin) toolchain=$(xcodebuild -version 2> /dev/null | tr '\n' ' ') ;;
-  Linux) toolchain="$(c++ --version | head -1); $(ldd --version 2>&1 | head -1)" ;;
+  # sed reads to the end: head would stop early and kill the writer (exit 141 under pipefail)
+  Linux) toolchain="$(c++ --version | sed -n 1p); $(ldd --version 2>&1 | sed -n 1p)" ;;
   *) toolchain="MSVC ${VCToolsVersion:-unknown}" ;;
 esac
 if [ -n "${GITHUB_RUN_ID:-}" ]; then
