@@ -1,0 +1,207 @@
+# Builds OpenUSD (usd.env) for Windows, Linux and wasm and puts them on the draft release
+# RELEASE names. The Mac adds macOS and iOS (scripts/release.sh), and whichever finishes
+# last publishes it (scripts/publish_if_complete.sh). README.md, "Making a release".
+#
+# A pull request: only the checks. A push to main: builds what the release lacks and uploads
+# it. Run by hand on another branch (Actions, "build", Run workflow): builds everything into
+# the run's artifacts and uploads nothing, to try a recipe change before merging it.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.env.outputs.release }}
+      publish: ${{ steps.mode.outputs.publish }}
+      windows: ${{ steps.need.outputs.windows }}
+      linux: ${{ steps.need.outputs.linux }}
+      wasm: ${{ steps.need.outputs.wasm }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      EVENT: ${{ github.event_name }}
+      REF: ${{ github.ref }}
+      BASE_REF: ${{ github.base_ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: usd.env, and that OpenUSD's tag names its commit
+        id: env
+        run: scripts/check_env.sh --remote >> "$GITHUB_OUTPUT"
+      # Against the PR's base, or for a push what main was before it (none on the first push).
+      - name: A changed recipe needs a new RELEASE
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            scripts/check_release_bump.sh "origin/$BASE_REF"
+          elif [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            scripts/check_release_bump.sh "$BEFORE"
+          fi
+      - name: Upload, or only build
+        id: mode
+        run: |
+          if [ "$REF" = refs/heads/main ] && [ "$EVENT" != pull_request ]; then
+            echo publish=true >> "$GITHUB_OUTPUT"
+          else
+            echo publish=false >> "$GITHUB_OUTPUT"
+          fi
+      - name: What to build
+        id: need
+        env:
+          RELEASE: ${{ steps.env.outputs.release }}
+          PUBLISH: ${{ steps.mode.outputs.publish }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            printf 'windows=false\nlinux=false\nwasm=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$PUBLISH" = true ]; then
+            assets=$(gh release view "$RELEASE" --json assets -q '.assets[].name' 2> /dev/null || true)
+          else
+            assets=
+          fi
+          # Only what the release lacks: a file on it is never built again.
+          for pair in windows:windows-x64.tar.gz linux:linux-x64.tar.gz wasm:wasm64.txt; do
+            if grep -qx "$RELEASE-${pair#*:}" <<< "$assets"; then
+              echo "${pair%%:*}=false"
+            else
+              echo "${pair%%:*}=true"
+            fi
+          done >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: check
+    if: needs.check.outputs.windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      # In one step, so the pack sees the compiler's version (VCToolsVersion). C:\w: USD's
+      # deepest paths stay under Windows' limit. Git's bash by its path: plain "bash" can be WSL's.
+      - name: Build and pack, in an x64 developer environment
+        shell: cmd
+        env:
+          SPARKUSD_WORK: C:\w
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VSDIR=%%i"
+          call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          call scripts\build_windows.cmd C:\w\install || exit /b 1
+          "%ProgramFiles%\Git\bin\bash.exe" scripts/package.sh windows-x64 C:/w/install || exit /b 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/*.tar.gz
+          compression-level: 0
+          retention-days: 14
+
+  linux:
+    needs: check
+    if: needs.check.outputs.linux == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    # Debian 12, sparkmcp's hosted image's base (python:3.13-slim-bookworm): a library built
+    # against a newer glibc wouldn't load there.
+    container: python:3.13-slim-bookworm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Tools
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends build-essential git ca-certificates curl zlib1g-dev > /dev/null
+          pip install -q "cmake>=3.28,<4"
+      - uses: actions/checkout@v4
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Build
+        run: JOBS=4 SPARKUSD_WORK=/w scripts/build_linux.sh /w/install
+      - name: Pack
+        run: scripts/package.sh linux-x64 /w/install
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: dist/*.tar.gz
+          compression-level: 0
+          retention-days: 14
+
+  wasm:
+    needs: check
+    if: needs.check.outputs.wasm == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RELEASE: ${{ needs.check.outputs.release }}
+      PUBLISH: ${{ needs.check.outputs.publish }}
+      IMAGE: ghcr.io/lightcrafttechnology/sparkusd-wasm:${{ needs.check.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # A tag is pushed once: if an earlier run pushed it (and failed later), reuse that image.
+      - name: Build, or take the image already pushed
+        run: |
+          if [ "$PUBLISH" = true ] && docker manifest inspect "$IMAGE" > /dev/null 2>&1; then
+            docker pull -q "$IMAGE"
+          else
+            scripts/build_wasm.sh
+            if [ "$PUBLISH" = true ]; then docker push -q "$IMAGE"; fi
+          fi
+      - name: Name the image, by digest, for the release
+        if: env.PUBLISH == 'true'
+        run: |
+          mkdir -p dist
+          docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE" > "dist/$RELEASE-wasm64.txt"
+          cat "dist/$RELEASE-wasm64.txt"
+      - uses: actions/upload-artifact@v4
+        if: env.PUBLISH == 'true'
+        with:
+          name: wasm64
+          path: dist/*.txt
+          retention-days: 14
+
+  publish:
+    needs: [check, windows, linux, wasm]
+    if: always() && needs.check.result == 'success' && needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        if: needs.windows.result == 'success' || needs.linux.result == 'success' || needs.wasm.result == 'success'
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Put the new files on the draft release
+        run: |
+          shopt -s nullglob
+          files=(dist/*)
+          if [ ${#files[@]} -gt 0 ]; then
+            source scripts/common.sh && load_env && ensure_draft_release
+            gh release upload "$RELEASE" "${files[@]}"
+          fi
+      - name: Publish it, if nothing's missing
+        run: scripts/publish_if_complete.sh
+      - name: A build failed
+        if: needs.windows.result == 'failure' || needs.linux.result == 'failure' || needs.wasm.result == 'failure'
+        run: exit 1

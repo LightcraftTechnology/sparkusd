@@ -1,0 +1,5 @@
+# OpenUSD's source, build_usd.py's downloads and build trees, installs, staging
+.work/
+# Packed releases
+dist/
+.DS_Store
